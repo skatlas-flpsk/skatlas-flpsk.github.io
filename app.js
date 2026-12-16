@@ -501,6 +501,15 @@
     };
   }
 
+  async function fetchOverpassQuery(query, fetchMs) {
+    const res = await fetchTimeout('https://overpass-api.de/api/interpreter', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: new URLSearchParams({ data: query }),
+    }, fetchMs);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  }
+
   async function directOverpass(geo, category, term, limit) {
     const isState = geo.scope === 'state';
     const [s, w, n, e] = geo.bbox;
@@ -511,22 +520,89 @@
     const parts = [];
     if (term) parts.push(`  nwr["name"~"${term.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}",i]${suffix};`);
     for (const [key, regex] of filters) parts.push(`  nwr["${key}"~"${regex}"]${suffix};`);
-    const query = `[out:json][timeout:${isState ? 180 : 60}];\n(\n${parts.join('\n')}\n);\nout center tags qt ${limit};`;
-    const body = new URLSearchParams({ data: query });
+
+    if (!isState) {
+      const query = `[out:json][timeout:60];\n(\n${parts.join('\n')}\n);\nout center tags qt ${limit};`;
+      let lastError = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try { return await fetchOverpassQuery(query, 70000); }
+        catch (err) {
+          lastError = err;
+          if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 2000 + attempt * 3000));
+        }
+      }
+      throw lastError || new Error('A fonte pública (OpenStreetMap) não respondeu.');
+    }
+
+    // Estado inteiro: uma consulta só com todos os filtros tende a timeout voltando vazia.
+    // Roda filtro a filtro com prazo total e mescla o que responder.
+    const merged = [];
+    const seen = new Set();
+    const deadline = Date.now() + 150000;
+    let degraded = false;
     let lastError = null;
-    for (let attempt = 0; attempt < (isState ? 2 : 3); attempt += 1) {
+    for (const part of parts) {
+      if (Date.now() >= deadline || merged.length >= limit) break;
+      const remaining = Math.min(limit - merged.length, 250);
+      const query = `[out:json][timeout:45];\n(\n${part}\n);\nout center tags qt ${remaining};`;
       try {
-        const res = await fetchTimeout('https://overpass-api.de/api/interpreter', {
-          method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' }, body,
-        }, isState ? 195000 : 70000);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
+        let data;
+        try { data = await fetchOverpassQuery(query, 55000); }
+        catch (firstErr) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          data = await fetchOverpassQuery(query, 55000);
+        }
+        const remark = String(data.remark || '');
+        if (/timed out/i.test(remark) && !(data.elements || []).length) degraded = true;
+        for (const element of data.elements || []) {
+          const key = `${element.type}/${element.id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(element);
+        }
       } catch (err) {
         lastError = err;
-        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 2000 + attempt * 3000));
+        degraded = true;
       }
     }
-    throw lastError || new Error('A fonte pública (OpenStreetMap) não respondeu.');
+    if (!merged.length) {
+      throw lastError || new Error('A varredura do estado inteiro não retornou resultados no tempo limite.');
+    }
+    return { elements: merged, degraded };
+  }
+
+  const DIRECT_SINGULAR = {
+    restaurants: 'Restaurante', cafes: 'Cafeteria', bars: 'Bar', fast_food: 'Lanchonete',
+    markets: 'Mercado', barbers: 'Barbearia', clinics: 'Clínica', dentists: 'Dentista',
+    pharmacies: 'Farmácia', workshops: 'Oficina', vehicles: 'Oficina', stores: 'Loja',
+    gyms: 'Academia', real_estate: 'Imobiliária', bakeries: 'Padaria', pet_shops: 'Pet shop',
+    accountants: 'Contabilidade', lawyers: 'Advocacia', finance: 'Banco', trades: 'Prestador',
+    education: 'Escola', hotels: 'Hotel', leisure: 'Cinema', spas: 'Spa', print: 'Copiadora',
+    funeral: 'Funerária', rentals: 'Locadora', services: 'Serviço',
+  };
+
+  async function directFast(geo, category) {
+    if (category === 'all' || category === 'term' || !DIRECT_SINGULAR[category]) return [];
+    const q = `${DIRECT_SINGULAR[category]}, ${geo.name}, Brasil`;
+    const params = new URLSearchParams({ q, format: 'jsonv2', addressdetails: '1', extratags: '1', limit: '50', 'accept-language': 'pt-BR' });
+    const res = await fetchTimeout(`https://nominatim.openstreetmap.org/search?${params}`, {}, 12000);
+    if (!res.ok) return [];
+    const data = await res.json();
+    const rules = (DIRECT_FILTERS[category] || []).map(([key, regex]) => [key, new RegExp(regex)]);
+    const items = [];
+    for (const entry of data) {
+      const entryClass = entry.category || '';
+      const entryType = entry.type || '';
+      if (!rules.some(([key, regex]) => entryClass === key && regex.test(entryType))) continue;
+      const tags = { ...(entry.extratags || {}), name: entry.name || '' };
+      if (entryClass && entryType) tags[entryClass] = entryType;
+      const item = directNormalize(
+        { type: entry.osm_type, id: entry.osm_id, lat: entry.lat, lon: entry.lon, tags },
+        geo, category,
+      );
+      if (item) items.push(item);
+    }
+    return items;
   }
 
   async function startDirectSearch({ city, uf, term, source }) {
@@ -536,18 +612,38 @@
       const geo = await directGeocode(city, uf);
       const isState = geo.scope === 'state';
       $('#table-skeleton')?.remove();
-      showRunner('Lendo dados do OpenStreetMap', 34, isState ? 'Estado inteiro — pode levar vários minutos' : 'Varrendo o OpenStreetMap');
-      const deep = await directOverpass(geo, state.category, term, isState ? 1000 : 400);
-      const items = [];
+      const fastItems = term ? [] : await directFast(geo, state.category).catch(() => []);
+      showRunner('Lendo dados do OpenStreetMap', 34, fastItems.length
+        ? `${fmt.format(fastItems.length)} resultados rápidos — a varredura completa continua`
+        : (isState ? 'Estado inteiro — pode levar vários minutos' : 'Varrendo o OpenStreetMap'));
+      let deep = { elements: [], degraded: false };
+      let deepDegraded = false;
+      try {
+        deep = await directOverpass(geo, state.category, term, isState ? 1000 : 400);
+        deepDegraded = Boolean(deep.degraded);
+      } catch (err) {
+        if (!fastItems.length) throw err;
+        deepDegraded = true;
+      }
+      const dedup = new Map();
       for (const element of deep.elements || []) {
         const item = directNormalize(element, geo, state.category === 'term' ? 'all' : state.category);
-        if (item) items.push(item);
+        if (item) dedup.set(item.id, item);
       }
-      const dedup = new Map(items.map((item) => [item.id, item]));
+      for (const item of fastItems) {
+        if (!dedup.has(item.id)) dedup.set(item.id, item);
+      }
+      if (!dedup.size) {
+        throw new Error(isState
+          ? 'A varredura do estado inteiro não retornou resultados no tempo limite. Tente uma cidade ou uma categoria específica.'
+          : 'Nenhum resultado retornou da fonte pública. Tente de novo em instantes.');
+      }
       state.results = [...dedup.values()].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name, 'pt-BR'));
-      const notice = source === 'osm'
-        ? 'Dados abertos do OpenStreetMap, consultados agora. “Sem site no mapa” é um sinal de oportunidade, não uma prova de ausência de site.'
-        : 'Google Maps não entrou nesta versão publicada; mostrando OpenStreetMap. Para usar o Google, rode o servidor com GOOGLE_PLACES_API_KEY.';
+      const notice = deepDegraded
+        ? 'A varredura completa do OpenStreetMap não respondeu por inteiro agora; mostrando resultados parciais/rápidos. Tente uma cidade ou categoria específica para a lista cheia.'
+        : source === 'osm'
+          ? 'Dados abertos do OpenStreetMap, consultados agora. “Sem site no mapa” é um sinal de oportunidade, não uma prova de ausência de site.'
+          : 'Google Maps não entrou nesta versão publicada; mostrando OpenStreetMap. Para usar o Google, rode o servidor com GOOGLE_PLACES_API_KEY.';
       finishSearch({
         city, state: uf, category: state.category, term, source,
         results: state.results, notice, tookMs: Date.now() - started,
